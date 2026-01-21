@@ -7,7 +7,7 @@ class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
     
     # Pollinations.ai Configuration (accessing Gemini)
-    gemini_api_key: str = "sk_BGrcs9o51eR4LndmsabGsaH8frZFQE4z"
+    gemini_api_key: str = ""  # REQUIRED: Set in .env file
     gemini_model: str = "gemini"  # Model name for Pollinations.ai
     gemini_timeout: int = 120
     
@@ -37,6 +37,10 @@ class Settings(BaseSettings):
         "lunch": 30,
         "dinner": 45
     }
+    
+    # Uber Eats Configuration
+    uber_eats_enabled: bool = True
+    uber_eats_base_url: str = "https://www.ubereats.com/search"
     
     model_config = SettingsConfigDict(
         env_file=".env",
