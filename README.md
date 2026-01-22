@@ -7,10 +7,13 @@ A production-grade conversational RAG-based AI agent for personalized diet-based
 - **Conversational Interface**: Natural language interaction with intelligent question flow
 - **Goal-Based Planning**: Supports weight loss, muscle gain, health, sports performance, and lifestyle goals
 - **RAG (Retrieval-Augmented Generation)**: Grounds responses in nutrition knowledge to prevent hallucination
-- **Local LLM**: Uses Ollama with LLaMA 3 for privacy and cost-effectiveness
+- **Cloud LLM**: Uses Pollinations.ai (Gemini) for powerful AI capabilities
 - **Dietary Restrictions**: Handles vegetarian, vegan, gluten-free, keto, and custom restrictions
 - **Allergen Awareness**: Respects food allergies and preferences
 - **Multi-Day Planning**: Generates structured meal plans for 1-30 days
+- **Google Calendar Integration**: Automatic meal reminders synced to your calendar
+- **Notification System**: Meal preparation reminders via APScheduler
+- **Uber Eats Integration**: AI-powered restaurant meal suggestions with direct ordering links
 - **Explanation System**: Provides reasoning for each meal choice
 
 ## 🏗️ Architecture
@@ -31,9 +34,12 @@ agent/
 ├── llm/
 │   └── ollama_client.py     # Ollama API client
 └── tools/
-    ├── meal_planner.py      # Meal plan generation
-    ├── ingredient_filter.py # Ingredient validation
-    └── explanation_generator.py  # Natural language explanations
+    ├── meal_planner.py           # Meal plan generation
+    ├── ingredient_filter.py      # Ingredient validation
+    ├── explanation_generator.py  # Natural language explanations
+    ├── calendar_service.py       # Google Calendar integration
+    ├── notification_service.py   # Meal reminders
+    └── uber_eats_service.py      # Restaurant ordering
 ```
 
 ### Design Principles

@@ -2,6 +2,7 @@
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from contextlib import asynccontextmanager
 
 from agent.schemas import UserMessage, AgentResponse
@@ -17,8 +18,10 @@ from agent.tools.meal_planner import MealPlanner
 from agent.tools.explanation_generator import ExplanationGenerator
 from agent.tools.calendar_service import CalendarService
 from agent.tools.notification_service import NotificationService, NotificationType
+from agent.tools.uber_eats_service import UberEatsService
 from agent.state import ConversationPhase
 from agent.utils import format_meal_plan_for_display
+from agent.meal_order_storage import meal_order_storage
 from config import settings
 
 
@@ -31,6 +34,7 @@ decision_engine: DecisionEngine = None
 explanation_generator: ExplanationGenerator = None
 calendar_service: CalendarService = None
 notification_service: NotificationService = None
+uber_eats_service: UberEatsService = None
 
 
 @asynccontextmanager
@@ -38,7 +42,7 @@ async def lifespan(app: FastAPI):
     """Manage application lifespan - startup and shutdown."""
     # Startup
     global llm_client, rag_retriever, meal_planner, conversation_manager
-    global decision_engine, explanation_generator, calendar_service, notification_service
+    global decision_engine, explanation_generator, calendar_service, notification_service, uber_eats_service
     
     print("🚀 Initializing Meal Planning Agent...")
     
@@ -84,6 +88,10 @@ async def lifespan(app: FastAPI):
     conversation_manager = ConversationManager(llm_client=llm_client)
     decision_engine = DecisionEngine()
     
+    # Initialize Uber Eats service
+    uber_eats_service = UberEatsService(llm_client, rag_retriever)
+    print("✅ Uber Eats service initialized")
+    
     print("✅ All systems initialized")
     print(f"🌐 Server starting on {settings.app_host}:{settings.app_port}")
     
@@ -115,14 +123,20 @@ app.add_middleware(
 # Add request logging middleware
 from fastapi import Request
 import time
+import logging
+
+logger = logging.getLogger("uvicorn.access")
 
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
     start_time = time.time()
-    print(f"\n📨 Incoming: {request.method} {request.url.path}", flush=True)
+    logger.info(f"📨 {request.method} {request.url.path}")
+    
     response = await call_next(request)
     duration = time.time() - start_time
-    print(f"✅ Response: {response.status_code} ({duration:.2f}s)", flush=True)
+    
+    logger.info(f"✅ {request.method} {request.url.path} - {response.status_code} ({duration:.2f}s)")
+    
     return response
 
 # Serve static files for frontend
@@ -163,6 +177,44 @@ async def health_check():
         "rag_documents": rag_retriever.get_document_count(),
         "active_sessions": conversation_memory.get_active_session_count()
     }
+
+
+@app.get("/order/{meal_id}", response_class=HTMLResponse)
+async def serve_meal_order_page(meal_id: str):
+    """Serve custom meal order landing page.
+    
+    Args:
+        meal_id: Unique meal suggestion ID
+        
+    Returns:
+        HTML page with meal details and ordering options
+    """
+    # Get meal data from storage
+    meal_data = meal_order_storage.get_meal(meal_id)
+    
+    if not meal_data:
+        return HTMLResponse(content="""
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <title>Meal Not Found</title>
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <style>
+                    body { font-family: Arial, sans-serif; text-align: center; padding: 50px; background: #f5f5f5; }
+                    .error { color: #e74c3c; }
+                </style>
+            </head>
+            <body>
+                <h1 class="error">❌ Meal Not Found</h1>
+                <p>This meal suggestion has expired or doesn't exist.</p>
+                <p>Please go back to the chat and request a new suggestion.</p>
+            </body>
+            </html>
+        """, status_code=404)
+    
+    # Generate the meal order page HTML
+    html_content = generate_meal_order_html(meal_data)
+    return HTMLResponse(content=html_content)
 
 
 @app.post("/chat", response_model=AgentResponse)
@@ -358,11 +410,17 @@ Examples:
                             start_msg = "starting from the next meal" if start_from_now else "starting tomorrow"
                             response += f"✅ Added {len(events)} reminders to your Google Calendar {start_msg}!\n"
                         else:
-                            # All today's meals have passed, start from tomorrow instead
+                            # All today's meals have passed, regenerate plan for full 7 days from tomorrow
                             if start_from_now:
-                                print("⚠️ All today's meals have passed, trying from tomorrow...")
+                                print("⚠️ All today's meals have passed, regenerating plan for tomorrow...")
                                 tomorrow_start = now + timedelta(days=1)
                                 tomorrow_start = tomorrow_start.replace(hour=0, minute=0, second=0, microsecond=0)
+                                
+                                # Regenerate a fresh 7-day meal plan starting tomorrow
+                                print("📝 Generating new 7-day meal plan starting tomorrow...")
+                                from agent.decision_engine import generate_meal_plan as gen_plan
+                                new_meal_plan = await gen_plan(state)
+                                state.last_meal_plan = new_meal_plan
                                 
                                 events = calendar_service.create_meal_plan_reminders(
                                     state.last_meal_plan,
@@ -374,7 +432,7 @@ Examples:
                                 calendar_events_created = len(events) > 0
                                 
                                 if calendar_events_created:
-                                    response += f"✅ All today's meals have passed, so I've scheduled {len(events)} reminders starting tomorrow!\n"
+                                    response += f"✅ All today's meals have passed, so I've scheduled {len(events)} reminders for a fresh 7-day plan starting tomorrow!\n"
                                 else:
                                     response += "⚠️ No calendar events were created. Please check the logs.\n"
                             else:
@@ -418,8 +476,11 @@ Examples:
                 else:
                     response += "\n⚠️ No reminders could be scheduled. All meal times may have already passed for today. Try creating a new meal plan for tomorrow."
                 
-                # Update phase to follow-up
-                state.update_phase(ConversationPhase.FOLLOW_UP)
+                # Ask about Uber Eats ordering
+                response += "\n\n🛵 **Would you like to order a meal from Uber Eats?**\n\nI can suggest restaurant meals that align with your goals and help you place an order!\n\nReply with **'yes'** if you'd like a suggestion, or **'no'** to skip."
+                
+                # Update phase to await Uber Eats confirmation
+                state.update_phase(ConversationPhase.AWAITING_UBER_EATS_CONFIRMATION)
                 state.add_message("agent", response)
                 conversation_memory.update_session(state)
                 
@@ -432,9 +493,41 @@ Examples:
                 # User declined calendar integration OR no meal plan available
                 if not state.last_meal_plan:
                     response = "I don't have a meal plan ready yet. Please tell me your goals and preferences first, and I'll create one for you! 😊"
+                    state.update_phase(ConversationPhase.FOLLOW_UP)
                 else:
-                    response = "No problem! Your meal plan is ready to use. Feel free to ask me anything else about nutrition or meal planning! 😊"
+                    # Skip to Uber Eats question
+                    response = "No problem! Your meal plan is ready to use.\n\n🛵 **Would you like to order a meal from Uber Eats?**\n\nI can suggest restaurant meals that align with your goals and help you place an order!\n\nReply with **'yes'** if you'd like a suggestion, or **'no'** to skip."
+                    state.update_phase(ConversationPhase.AWAITING_UBER_EATS_CONFIRMATION)
                 
+                state.add_message("agent", response)
+                conversation_memory.update_session(state)
+                
+                return AgentResponse(
+                    session_id=user_message.session_id,
+                    message=response,
+                    needs_more_info=False
+                )
+        
+        elif action == AgentAction.CONTINUE_CONVERSATION and state.phase == ConversationPhase.AWAITING_UBER_EATS_CONFIRMATION:
+            # User responding to Uber Eats ordering question
+            user_response = user_message.message.lower().strip()
+            wants_uber_eats = any(word in user_response for word in ['yes', 'sure', 'ok', 'yeah', 'yep', 'please'])
+            
+            if wants_uber_eats:
+                # Ask for user location
+                response = "Great! To suggest restaurants near you, I need to know your location.\n\n📍 **Please provide your city or zip code:**"
+                state.update_phase(ConversationPhase.AWAITING_USER_LOCATION)
+                state.add_message("agent", response)
+                conversation_memory.update_session(state)
+                
+                return AgentResponse(
+                    session_id=user_message.session_id,
+                    message=response,
+                    needs_more_info=True
+                )
+            else:
+                # User declined Uber Eats
+                response = "No problem! Feel free to ask me anything else about nutrition or meal planning! 😊"
                 state.update_phase(ConversationPhase.FOLLOW_UP)
                 state.add_message("agent", response)
                 conversation_memory.update_session(state)
@@ -445,12 +538,123 @@ Examples:
                     needs_more_info=False
                 )
         
-        elif action == AgentAction.CONTINUE_CONVERSATION and state.phase == ConversationPhase.FOLLOW_UP:
-            # Check if user is requesting next week's meal plan
-            user_msg_lower = user_message.message.lower()
-            is_next_week_request = any(phrase in user_msg_lower for phrase in ['next week', 'week 2', 'continue', 'more days', 'next 7'])
+        elif action == AgentAction.CONTINUE_CONVERSATION and state.phase == ConversationPhase.AWAITING_USER_LOCATION:
+            # User provided location
+            state.user_location = user_message.message.strip()
             
-            if is_next_week_request and state.current_week < (state.total_duration_days // 7):
+            # Generate restaurant meal suggestion
+            meal_suggestion = await uber_eats_service.suggest_restaurant_meal(
+                preferences=state.preferences,
+                location=state.user_location,
+                previous_suggestions=state.previous_restaurant_suggestions
+            )
+            
+            # Store suggestion
+            state.current_restaurant_suggestion = meal_suggestion
+            state.previous_restaurant_suggestions.append(meal_suggestion['name'])
+            
+            # Format response
+            response = uber_eats_service.format_meal_suggestion_message(meal_suggestion)
+            
+            state.update_phase(ConversationPhase.AWAITING_MEAL_FEEDBACK)
+            state.add_message("agent", response)
+            conversation_memory.update_session(state)
+            
+            return AgentResponse(
+                session_id=user_message.session_id,
+                message=response,
+                needs_more_info=True
+            )
+        
+        elif action == AgentAction.CONTINUE_CONVERSATION and state.phase == ConversationPhase.AWAITING_MEAL_FEEDBACK:
+            # User responding to meal suggestion
+            user_response = user_message.message.lower().strip()
+            wants_to_order = any(phrase in user_response for phrase in ['order', 'yes', 'like', 'good', 'perfect', 'great'])
+            wants_different = any(phrase in user_response for phrase in ['different', 'another', 'no', 'else', 'other'])
+            
+            if wants_to_order and not wants_different:
+                # User wants to order this meal
+                meal_name = state.current_restaurant_suggestion['name']
+                uber_url = state.current_restaurant_suggestion['uber_eats_url']
+                
+                response = f"Perfect! 🎉\n\n**To order your {meal_name}:**\n\n1. Click this link: {uber_url}\n2. Browse restaurants offering this meal\n3. Add to cart and checkout\n\nEnjoy your meal! Feel free to ask me for more suggestions anytime. 😊"
+                
+                state.update_phase(ConversationPhase.FOLLOW_UP)
+                state.add_message("agent", response)
+                conversation_memory.update_session(state)
+                
+                return AgentResponse(
+                    session_id=user_message.session_id,
+                    message=response,
+                    needs_more_info=False
+                )
+            elif wants_different:
+                # User wants a different suggestion
+                meal_suggestion = await uber_eats_service.suggest_restaurant_meal(
+                    preferences=state.preferences,
+                    location=state.user_location,
+                    previous_suggestions=state.previous_restaurant_suggestions
+                )
+                
+                # Store new suggestion
+                state.current_restaurant_suggestion = meal_suggestion
+                state.previous_restaurant_suggestions.append(meal_suggestion['name'])
+                
+                # Format response
+                response = "Sure! Here's another option:\n\n" + uber_eats_service.format_meal_suggestion_message(meal_suggestion)
+                
+                state.add_message("agent", response)
+                conversation_memory.update_session(state)
+                
+                return AgentResponse(
+                    session_id=user_message.session_id,
+                    message=response,
+                    needs_more_info=True
+                )
+            else:
+                # Unclear response
+                response = "I'm not sure what you'd like to do. Would you like to:\n• **Order this meal** - Reply 'yes' or 'order'\n• **See a different suggestion** - Reply 'different' or 'another'\n• **Skip ordering** - Reply 'no thanks'"
+                
+                state.add_message("agent", response)
+                conversation_memory.update_session(state)
+                
+                return AgentResponse(
+                    session_id=user_message.session_id,
+                    message=response,
+                    needs_more_info=True
+                )
+        
+        elif action == AgentAction.CONTINUE_CONVERSATION and state.phase == ConversationPhase.FOLLOW_UP:
+            # Use LLM to detect user intent
+            intent_prompt = f"""Analyze the user's message and determine their intent.
+
+User message: "{user_message.message}"
+
+Respond with ONLY ONE of these exact words:
+- ORDER_FOOD (if user wants to order restaurant/delivery food)
+- NEXT_WEEK (if user wants next week's meal plan)
+- GENERAL (for any other question or conversation)
+
+Intent:"""
+            
+            intent_response = await llm_client.generate(intent_prompt, max_tokens=10)
+            detected_intent = intent_response.strip().upper()
+            
+            if "ORDER" in detected_intent:
+                # User wants to order restaurant food - transition to Uber Eats flow
+                response = "Great! I can help you order a restaurant meal from Uber Eats that aligns with your goals.\n\n🛵 **Would you like me to suggest a meal for you?**\n\nReply with **'yes'** to get a personalized suggestion!"
+                state.update_phase(ConversationPhase.AWAITING_UBER_EATS_CONFIRMATION)
+                
+                state.add_message("agent", response)
+                conversation_memory.update_session(state)
+                
+                return AgentResponse(
+                    session_id=user_message.session_id,
+                    message=response,
+                    needs_more_info=True
+                )
+            
+            if "NEXT" in detected_intent and state.current_week < (state.total_duration_days // 7):
                 # Generate next week
                 state.current_week += 1
                 
@@ -695,6 +899,341 @@ async def enable_calendar():
         return {"message": "Calendar service enabled successfully"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to enable calendar: {str(e)}")
+
+
+def generate_meal_order_html(meal_data: dict) -> str:
+    """Generate beautiful HTML for meal order landing page.
+    
+    Args:
+        meal_data: Meal suggestion data
+        
+    Returns:
+        Complete HTML page as string
+    """
+    from urllib.parse import quote_plus
+    
+    # Extract meal details
+    meal_name = meal_data.get('name', 'Delicious Meal')
+    description = meal_data.get('description', '')
+    calories = meal_data.get('calories', 'N/A')
+    protein = meal_data.get('protein_g', 'N/A')
+    carbs = meal_data.get('carbs_g', 'N/A')
+    fats = meal_data.get('fat_g', 'N/A')
+    why_fits = meal_data.get('why_it_fits', 'It aligns with your nutritional goals')
+    location = meal_data.get('location', '')
+    
+    # Generate platform URLs
+    encoded_meal = quote_plus(meal_name)
+    
+    # Uber Eats URL
+    uber_eats_url = f"https://www.ubereats.com/search?q={encoded_meal}"
+    
+    # PickMe Food URL (Sri Lanka)
+    pickme_url = f"https://pickme.lk/food?search={encoded_meal}"
+    
+    # WhatsApp message template
+    whatsapp_text = quote_plus(f"Hi! I'd like to order: {meal_name}")
+    whatsapp_url = f"https://wa.me/?text={whatsapp_text}"
+    
+    html = f"""
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>{meal_name} - Order Now</title>
+        <style>
+            * {{
+                margin: 0;
+                padding: 0;
+                box-sizing: border-box;
+            }}
+            
+            body {{
+                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica', 'Arial', sans-serif;
+                background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+                min-height: 100vh;
+                padding: 20px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+            }}
+            
+            .container {{
+                max-width: 600px;
+                background: white;
+                border-radius: 20px;
+                box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+                overflow: hidden;
+                animation: slideUp 0.5s ease-out;
+            }}
+            
+            @keyframes slideUp {{
+                from {{
+                    opacity: 0;
+                    transform: translateY(30px);
+                }}
+                to {{
+                    opacity: 1;
+                    transform: translateY(0);
+                }}
+            }}
+            
+            .header {{
+                background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+                color: white;
+                padding: 30px;
+                text-align: center;
+            }}
+            
+            .header h1 {{
+                font-size: 28px;
+                margin-bottom: 8px;
+            }}
+            
+            .header p {{
+                opacity: 0.9;
+                font-size: 14px;
+            }}
+            
+            .meal-icon {{
+                font-size: 48px;
+                margin-bottom: 10px;
+            }}
+            
+            .content {{
+                padding: 30px;
+            }}
+            
+            .meal-title {{
+                font-size: 24px;
+                font-weight: 700;
+                color: #111827;
+                margin-bottom: 12px;
+            }}
+            
+            .meal-description {{
+                color: #6b7280;
+                line-height: 1.6;
+                margin-bottom: 24px;
+                font-size: 15px;
+            }}
+            
+            .nutrition-grid {{
+                display: grid;
+                grid-template-columns: repeat(4, 1fr);
+                gap: 12px;
+                margin-bottom: 24px;
+            }}
+            
+            .nutrition-item {{
+                background: #f9fafb;
+                border-radius: 12px;
+                padding: 16px 12px;
+                text-align: center;
+            }}
+            
+            .nutrition-value {{
+                font-size: 20px;
+                font-weight: 700;
+                color: #10b981;
+                display: block;
+                margin-bottom: 4px;
+            }}
+            
+            .nutrition-label {{
+                font-size: 12px;
+                color: #6b7280;
+                text-transform: uppercase;
+                letter-spacing: 0.5px;
+            }}
+            
+            .why-fits {{
+                background: #ecfdf5;
+                border-left: 4px solid #10b981;
+                padding: 16px;
+                border-radius: 8px;
+                margin-bottom: 24px;
+            }}
+            
+            .why-fits-label {{
+                font-size: 12px;
+                font-weight: 600;
+                color: #059669;
+                text-transform: uppercase;
+                margin-bottom: 8px;
+            }}
+            
+            .why-fits-text {{
+                color: #065f46;
+                line-height: 1.6;
+                font-size: 14px;
+            }}
+            
+            .order-section {{
+                margin-top: 30px;
+            }}
+            
+            .order-title {{
+                font-size: 18px;
+                font-weight: 600;
+                color: #111827;
+                margin-bottom: 16px;
+                text-align: center;
+            }}
+            
+            .platform-buttons {{
+                display: flex;
+                flex-direction: column;
+                gap: 12px;
+            }}
+            
+            .platform-btn {{
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                gap: 12px;
+                padding: 16px 24px;
+                border-radius: 12px;
+                text-decoration: none;
+                font-weight: 600;
+                font-size: 16px;
+                transition: all 0.2s;
+                border: none;
+                cursor: pointer;
+            }}
+            
+            .uber-eats {{
+                background: #000000;
+                color: white;
+            }}
+            
+            .uber-eats:hover {{
+                background: #1a1a1a;
+                transform: translateY(-2px);
+                box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+            }}
+            
+            .pickme {{
+                background: #f59e0b;
+                color: white;
+            }}
+            
+            .pickme:hover {{
+                background: #d97706;
+                transform: translateY(-2px);
+                box-shadow: 0 4px 12px rgba(245, 158, 11, 0.3);
+            }}
+            
+            .whatsapp {{
+                background: #25d366;
+                color: white;
+            }}
+            
+            .whatsapp:hover {{
+                background: #128c7e;
+                transform: translateY(-2px);
+                box-shadow: 0 4px 12px rgba(37, 211, 102, 0.3);
+            }}
+            
+            .platform-icon {{
+                font-size: 24px;
+            }}
+            
+            .location-info {{
+                background: #f3f4f6;
+                padding: 12px;
+                border-radius: 8px;
+                text-align: center;
+                margin-top: 20px;
+                font-size: 14px;
+                color: #6b7280;
+            }}
+            
+            .location-info strong {{
+                color: #374151;
+            }}
+            
+            @media (max-width: 640px) {{
+                .nutrition-grid {{
+                    grid-template-columns: repeat(2, 1fr);
+                }}
+                
+                .header h1 {{
+                    font-size: 24px;
+                }}
+                
+                .meal-title {{
+                    font-size: 20px;
+                }}
+            }}
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <div class="header">
+                <div class="meal-icon">🍽️</div>
+                <h1>Your Personalized Meal</h1>
+                <p>Ready to order? Choose your preferred platform below</p>
+            </div>
+            
+            <div class="content">
+                <h2 class="meal-title">{meal_name}</h2>
+                <p class="meal-description">{description}</p>
+                
+                <div class="nutrition-grid">
+                    <div class="nutrition-item">
+                        <span class="nutrition-value">{calories}</span>
+                        <span class="nutrition-label">Calories</span>
+                    </div>
+                    <div class="nutrition-item">
+                        <span class="nutrition-value">{protein}g</span>
+                        <span class="nutrition-label">Protein</span>
+                    </div>
+                    <div class="nutrition-item">
+                        <span class="nutrition-value">{carbs}g</span>
+                        <span class="nutrition-label">Carbs</span>
+                    </div>
+                    <div class="nutrition-item">
+                        <span class="nutrition-value">{fats}g</span>
+                        <span class="nutrition-label">Fats</span>
+                    </div>
+                </div>
+                
+                <div class="why-fits">
+                    <div class="why-fits-label">✅ Why This Meal?</div>
+                    <div class="why-fits-text">{why_fits}</div>
+                </div>
+                
+                <div class="order-section">
+                    <h3 class="order-title">🛵 Order This Meal Now</h3>
+                    
+                    <div class="platform-buttons">
+                        <a href="{uber_eats_url}" class="platform-btn uber-eats" target="_blank">
+                            <span class="platform-icon">🚗</span>
+                            <span>Order on Uber Eats</span>
+                        </a>
+                        
+                        <a href="{pickme_url}" class="platform-btn pickme" target="_blank">
+                            <span class="platform-icon">🛺</span>
+                            <span>Order on PickMe Food</span>
+                        </a>
+                        
+                        <a href="{whatsapp_url}" class="platform-btn whatsapp" target="_blank">
+                            <span class="platform-icon">💬</span>
+                            <span>Order via WhatsApp</span>
+                        </a>
+                    </div>
+                    
+                    {f'<div class="location-info">📍 Delivery to: <strong>{location}</strong></div>' if location else ''}
+                </div>
+            </div>
+        </div>
+    </body>
+    </html>
+    """
+    
+    return html
 
 
 if __name__ == "__main__":

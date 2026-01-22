@@ -973,6 +973,7 @@
             if (content) {
                 let processedContent = content
                     .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+                    .replace(/(https?:\/\/[^\s]+)/g, '<a href="$1" target="_blank" style="color: #10b981; text-decoration: underline; font-weight: 500;">$1</a>')
                     .replace(/\n/g, '<br>');
                 
                 const textDiv = document.createElement('div');

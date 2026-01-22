@@ -17,6 +17,10 @@ class ConversationPhase(str, Enum):
     PLANNING = "planning"
     PLAN_DELIVERED = "plan_delivered"
     AWAITING_CALENDAR_CONFIRMATION = "awaiting_calendar_confirmation"
+    AWAITING_UBER_EATS_CONFIRMATION = "awaiting_uber_eats_confirmation"
+    AWAITING_USER_LOCATION = "awaiting_user_location"
+    SUGGESTING_RESTAURANT_MEAL = "suggesting_restaurant_meal"
+    AWAITING_MEAL_FEEDBACK = "awaiting_meal_feedback"
     FOLLOW_UP = "follow_up"
 
 
@@ -46,6 +50,11 @@ class ConversationState:
     total_duration_days: int = 0
     current_week: int = 1
     weekly_meal_plans: List[dict] = field(default_factory=list)
+    
+    # Uber Eats integration
+    user_location: Optional[str] = None
+    current_restaurant_suggestion: Optional[dict] = None
+    previous_restaurant_suggestions: List[str] = field(default_factory=list)
     
     def add_message(self, role: str, content: str) -> None:
         """Add a message to conversation history.

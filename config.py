@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     # Application Configuration
     app_host: str = "0.0.0.0"
     app_port: int = 8000
+    app_url: str = "http://localhost:8000"  # Base URL for generating links
     log_level: str = "INFO"
     
     # RAG Configuration
